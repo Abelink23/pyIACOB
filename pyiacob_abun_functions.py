@@ -650,41 +650,40 @@ def FASTWIND_tab_interpolate(T_new,grid_table,g,He,Q,b,el_input='Si',n=3):
         grid_table 
 
     '''
-    
+    T_new=int(T_new)
+
     FW_table_og=findtable(grid_table,path=maindir+'tables/')
     FW_table_og = FW_table_og[(FW_table_og['He']==He)]
     FW_table_og=FW_table_og[FW_table_og['Grid_name']==FW_table_og['Grid_name'][0]]
     FW_table=FW_table_og[(FW_table_og['g']==g) & 
                          (FW_table_og['Q']==Q) & (FW_table_og['b']==b)] 
-    list_of_tables=[]
     
-    T_list=sorted(set(FW_table['T']))
+    Tcol=np.rint(np.asarray(FW_table['T']).astype(float)).astype(int)
+    T_list=sorted(set(Tcol))
     
-    if len(T_list)<n:
+    if len(T_list)<max(n,2):
         print('ERROR: Try with different parameters: not enough T points in the table '+
               'to interpolate with ' + str(n) + ' points.')
         return None
-    
-    Tarr=[]
-    for j in range(n):
-        nearest=T_list[min(range(len(T_list)),key=lambda i : abs(int(T_list[i])-int(T_new)))]
-        if j<1:
-            new_tab=FW_table[FW_table['T']==nearest]
 
-        list_of_tables.append(FW_table[FW_table['T']==nearest])
-        Tarr.append(nearest)
-        T_list.remove(nearest)
+    if T_new in T_list:
+        print('T = ' + str(T_new) + ' already exists in the table, nothing to interpolate.')
+        return None    
     
-    Tarr=sorted(Tarr)
+    # All the available T sorted by distance to T_new: the first n are the nominal
+    # points, the rest are used as replacements when an EW is NaN
+    T_by_dist=sorted(T_list,key=lambda t : abs(t-T_new))
+    Tarr=sorted(T_by_dist[:n])
     
-    new_tab['T']=T_new
+    new_tab=FW_table[Tcol==T_by_dist[0]]
+    new_tab['T']=str(T_new) 
     
     bar = pb.ProgressBar(maxval=len(new_tab),widgets=[pb.Bar('=','[',']'),' ',pb.Percentage()])
     bar.start()
     
     new_tab['Folder']=new_tab['Folder'].astype('60str')
     
-    if np.sum(np.array(Tarr,dtype=int)<int(T_new))!=np.sum(np.array(Tarr,dtype=int)>int(T_new)):
+    if np.sum(np.array(Tarr)<T_new)!=np.sum(np.array(Tarr)>T_new):
         print('WARNING: asymetric interpolation')
         new_tab['Grid_name']='asymetric-interp'
     else:
@@ -692,32 +691,54 @@ def FASTWIND_tab_interpolate(T_new,grid_table,g,He,Q,b,el_input='Si',n=3):
         new_tab['Grid_name']='symetric-interp'
     
     ind=0
-
+    
     for ab_i in list(sorted(set(FW_table['abun_'+el_input]))):
+        
         for micro_i in list(sorted(set(FW_table['micro']))):
             mask=((FW_table['micro']==micro_i) & (FW_table['abun_'+el_input]==ab_i))
             masknewtab=((new_tab['micro']==micro_i) & (new_tab['abun_'+el_input]==ab_i)) 
+            if not np.any(mask) or not np.any(masknewtab):
+                print("ERROR: no data wiht micro = %s and abun = %s"%(micro_i, ab_i)) 
+                continue
             for colname in new_tab.colnames:
+                
                 if 'EW' in colname:
-                    EW_arr=np.empty(len(Tarr),dtype=float)
-                    for ii in range(len(Tarr)):
-                        try:
-                            EW_arr[ii]=FW_table[colname][(FW_table['T']==Tarr[ii]) & mask][0]
-                            cont='y'
-                        except:
-                            print('ERROR in', ab_i,micro_i,Tarr[ii], g)
-                            EW_arr[ii]=np.nan
-                            cont='n'
-                    if cont=='y':
-                        tck=splrep(np.array(Tarr,dtype=int),np.array(EW_arr,dtype=float),s=50)
-                        new_tab[colname][masknewtab]=BSpline(*tck)(np.array(T_new,dtype=int))
-                        new_tab['Folder'][masknewtab]='T(int)g'+(FW_table['Folder'][(FW_table['T']==Tarr[ii]) & mask][0]).split('g')[1]
-                        
-                    else:
-                        print('NO MODEL WITH AB=%s, MICRO=%s, T=%s'%(ab_i,micro_i,Tarr[ii]))
+                    T_used=[]
+                    EW_used=[]
+                    
+                    # Take the n nearest T with a valid EW, skipping NaN/missing values
+                    for T_i in T_by_dist:
+                        if len(T_used)==n:
+                            break
+                        EW_i=FW_table[colname][(Tcol==T_i) & mask]
+                        if len(EW_i)==0 or np.ma.is_masked(EW_i[0]) or not np.isfinite(EW_i[0]):
+                            print('NaN in', colname, ab_i, micro_i, T_i, g, '-> using next nearest T')
+                            continue
+                        T_used.append(T_i)
+                        EW_used.append(float(EW_i[0]))
+                    
+                    if len(T_used)<2:
+                        print('ERROR: less than 2 valid points in', colname, ab_i, micro_i, g)
+                        new_tab[colname][masknewtab]=np.nan
+                        continue
+                    
+                    order=np.argsort(T_used)
+                    T=np.array(T_used,dtype=int)[order]
+                    EW=np.array(EW_used,dtype=float)[order]
+                    
+                    k=min(3,len(T)-1)
+                    tck=splrep(T, EW, s=len(T), k=k)
+                    EW_new=BSpline(*tck)(T_new)
+                    
+                    new_tab[colname][masknewtab]=EW_new
+                
+            # Renamed once per row (not once per EW column)
+            new_tab['Folder'][masknewtab]=['T(int)' + folderi.split("g")[1] 
+                                           for folderi in new_tab['Folder'][masknewtab]]
+                  
             ind=ind+1
-            # bar.update(ind)
-            
+            bar.update(ind)   
+    
     print('\n')
     bar.finish()
     
@@ -729,7 +750,7 @@ def FASTWIND_tab_interpolate(T_new,grid_table,g,He,Q,b,el_input='Si',n=3):
     new_tab.write(maindir+'tables/'+grid_table,format='fits',overwrite=True) 
         
     print('File saved as: tables/'+grid_table)
-    
+
     return None
 
 #%%
@@ -993,9 +1014,11 @@ def plot_best_model_element(ref_file,el_input,star_db,star_measure,
                                         int(vmac_star),R=int(R_star)) 
                 
         axs[i].axvline(wavei, color='tab:blue',ls='--', alpha=0.5)
-        axs[i].plot(wave_st,flux_st,label=linei,c='navy')
 
-        axs[i].set_xlim(np.amin(wave_st),np.amax(wave_st))
+        if len(wave_st)>0:
+            axs[i].plot(wave_st,flux_st,label=linei,c='navy')
+
+        axs[i].set_xlim(xrange[0],xrange[1])
         axs[i].set_xlabel(r'$\lambda$ ($\AA$)')
 
         if flagi <0.5:
@@ -1124,11 +1147,16 @@ def plot_best_model(ref_file,el_input,star_db,star_measure,
     #SI/el_input
     El_lineindex=[index for index, i in enumerate(linenames) if (i[0:len(el_input)]==el_input)]
     
-    rows0=3
-    cols0=len(He_lineindex)*len(Balmer_lineindex)*len(El_lineindex)
-    
-    fig0=plt.figure(figsize=(20,10),constrained_layout=True)    
-    
+    fig0 = plt.figure(figsize=(20,10))
+    subfigs = fig0.subfigures(3, 1)
+    axs_H  = np.atleast_1d(subfigs[0].subplots(1, len(Balmer_lineindex), sharey=True))
+    axs_He = np.atleast_1d(subfigs[1].subplots(1, len(He_lineindex),     sharey=True))
+    axs_El = np.atleast_1d(subfigs[2].subplots(1, len(El_lineindex),     sharey=True))
+
+    subfigs[0].subplots_adjust(left=0.05, right=0.99, bottom=0.18, top=0.85, wspace=0.05)
+    subfigs[1].subplots_adjust(left=0.05, right=0.99, bottom=0.18, top=0.95, wspace=0.05)
+    subfigs[2].subplots_adjust(left=0.05, right=0.99, bottom=0.18, top=0.95, wspace=0.05)    
+
     
     modeli=find_FW_model(FW_EW_measuretab['Grid_name'][FW_EW_measuretab["He"] == str(fixed_He)][0], 
                          el_input, str('%d'%(int(nearest_T))), str(int(nearest_g)),
@@ -1146,11 +1174,6 @@ def plot_best_model(ref_file,el_input,star_db,star_measure,
 
     print("H LINES")
     
-    row0=0
-    gs0=fig0.add_gridspec(rows0,cols0)
-
-    start=0
-    step=int(cols0/len(Balmer_lineindex))
     fluxmin=1
     fluxmax=1.3
     for c,ind in zip(range(len(Balmer_lineindex)),Balmer_lineindex):
@@ -1173,29 +1196,27 @@ def plot_best_model(ref_file,el_input,star_db,star_measure,
         wavemodi,fluxmodi=broadened_FASTWIND_model(modeli,micro_final, linei ,int(vsini_star),
                                         int(vmac_star),R=int(R_star)) 
         
-        ax=fig0.add_subplot(gs0[row0,int(start):int(start+step)])
+        ax = axs_H[c]  
         ax.axvline(wavei, color='red',ls='--', alpha=0.75)
-        ax.plot(wave_st,flux_st,label=linei,c='navy')
+        if len(wave_st)>0:
+
+            ax.plot(wave_st,flux_st,label=linei,c='navy')
+
         ax.plot(wavemodi,fluxmodi,alpha=0.75,c='green')
         
-        ax.set_xlim(np.amin(wave_st),np.amax(wave_st))
+        ax.set_xlim(xrange[0],xrange[1])
         ax.set_ylim(fluxmin,fluxmax)
         ax.set_xlabel(r'$\lambda$ ($\AA$)')
         ax.legend(loc='upper right',fancybox=True, framealpha=0.7)
         
-        if start<1:
+        if c == 0:                       
             ax.set_ylabel('Normalized flux')
         else:
-            ax.set_yticks([])
-
-        start=start+step
+            ax.tick_params(labelleft=False)  
 
     #FILA 2: HELIO
     print("HE LINES")
 
-    row0=1
-    start=0
-    step=int(cols0/len(He_lineindex))
     fluxmin=1
     for c,ind in zip(range(len(He_lineindex)),He_lineindex):
         wavei=linewaves[ind]
@@ -1215,29 +1236,28 @@ def plot_best_model(ref_file,el_input,star_db,star_measure,
         wavemodi,fluxmodi=broadened_FASTWIND_model(modeli,micro_final, linei ,int(vsini_star),
                                         int(vmac_star),R=int(R_star))
         
-        ax=fig0.add_subplot(gs0[row0,int(start):int(start+step)])
+        ax = axs_He[c]
         ax.axvline(wavei, color='red',ls='--', alpha=0.75)
-        ax.plot(wave_st,flux_st,label=linei,c='navy')
+        if len(wave_st)>0:
+
+            ax.plot(wave_st,flux_st,label=linei,c='navy')    
+
         ax.plot(wavemodi,fluxmodi,alpha=0.75,c='green')
         
-        ax.set_xlim(np.amin(wave_st),np.amax(wave_st))
+        ax.set_xlim(xrange[0],xrange[1])
         ax.set_ylim(fluxmin,1.3)
         ax.set_xlabel(r'$\lambda$ ($\AA$)')
         ax.legend(loc='upper right',fancybox=True, framealpha=0.7)
         
-        if start<1:
+        if c == 0:                       
             ax.set_ylabel('Normalized flux')
         else:
-            ax.set_yticks([])            
-        start=start+step
+            ax.tick_params(labelleft=False)
 
     #FILA 3: ELEMENTO
 
     print("%s LINES"%el_input)
         
-    row0=2  
-    start=0
-    step=int(cols0/len(El_lineindex))
     fluxmin=1
     for c,ind in zip(range(len(El_lineindex)),El_lineindex):
         wavei=linewaves[ind]
@@ -1257,36 +1277,27 @@ def plot_best_model(ref_file,el_input,star_db,star_measure,
         wavemodi,fluxmodi=broadened_FASTWIND_model(modeli,micro_final, linei ,int(vsini_star),
                                         int(vmac_star),R=int(R_star))
         
-        ax=fig0.add_subplot(gs0[row0,int(start):int(start+step)])
+        ax = axs_El[c]
         ax.axvline(wavei, color='red',ls='--', alpha=0.75)
-        ax.plot(wave_st,flux_st,label=linei,c='navy')
+
+        if len(wave_st)>0:
+
+            ax.plot(wave_st,flux_st,label=linei,c='navy')
+
         ax.plot(wavemodi,fluxmodi,alpha=0.75,c='green')
         
-        ax.set_xlim(np.amin(wave_st),np.amax(wave_st))
+        ax.set_xlim(xrange[0],xrange[1])
         ax.set_ylim(fluxmin,1.3)
         ax.set_xlabel(r'$\lambda$ ($\AA$)')
         ax.legend(loc='upper right',fancybox=True, framealpha=0.7)
 
-        if start<1:
+        if c == 0:                       
             ax.set_ylabel('Normalized flux')
         else:
-            ax.set_yticks([])         
-
-        #reconstructed gaussian fit
-
-        RVi = star_measuretab["RV_%s"%linei][0]
-        FWHMi = star_measuretab["FW_%s"%linei][0]
-        DEPi = star_measuretab["dep_%s"%linei][0]
-
-        wave_gaussian, flux_gaussian = gaussian_reconstruct(RVi,FWHMi,DEPi,wavei)
-
-        ax.plot(wave_gaussian[(wave_gaussian>xrange[0]) & (wave_gaussian<xrange[1])],
-                flux_gaussian[(wave_gaussian>xrange[0]) & (wave_gaussian<xrange[1])],
-                "--",c="purple",alpha=0.9, linewidth=0.5)
+            ax.tick_params(labelleft=False)      
         
         #!! igual se puede poner de colores diferntes si se mide "bien"  o no (como abel en sus plots de measure...)
-
-        start=start+step    
+ 
         
     fig0.suptitle(r"%s (%s) log g=%.1f dex, Teff=%i K, log Q=-%.1f dex, $\beta$=%.1f, $\xi_t$=%d km/s, $\epsilon$(%s)=%.2f dex" 
                   %(star_name,spc_star,int(nearest_g)/100,int(nearest_T)*100, 
@@ -1659,8 +1670,6 @@ def calc_Tg(ref_file,spc_star,orig,el_input,star_measure,syn_measure,lines,
     plt.tight_layout()
     plt.show(block=False)
     fig.savefig(savepath+star_name+'_Silines.png')
-
-    stop = input("Press return to continue with the analysis.")
 
     si_selection=''
         
@@ -2071,7 +2080,8 @@ def best_Tg(ref_file,spc_star,orig,table_calcTg,
     if beta_fixed: 
         FW_measure = FW_measure[(FW_measure['b']==fixed_b)]
     else:
-        FW_measure = FW_measure[(FW_measure['b']=="10") | (FW_measure['b']=="20")]
+        # FW_measure = FW_measure[(FW_measure['b']=="10") | (FW_measure['b']=="20")]
+        pass # beta is free 
 
     star_measure=findtable(star_measure_file,path=maindir+'tables/')
     star_measure=star_measure[star_measure['Ref_file']==ref_file][0]
@@ -2178,6 +2188,46 @@ def best_Tg(ref_file,spc_star,orig,table_calcTg,
     wave = star.wave
     flux = star.flux    
 
+    # CHECK WHICH LINES ARE REALLY IN THE OBSERVED SPECTRUM AND DROP THE REST
+
+    Balmer_all = list(Balmer_lineindex)   # keep the full list for the paper panels
+
+    # A line is NOT available if, inside +/- cov_half_window:
+    #   - there are fewer than cov_min_pix valid pixels (finite and > 0),
+    #   - the line core (+/- cov_core_half) has fewer than 3 valid pixels,
+    #   - the valid pixels span less than cov_min_span_frac of the window (line at the edge),
+    #   - there is a gap larger than cov_max_gap_aa (e.g. inter-order / CCD gap).
+
+    cov_half_window = 30.
+    cov_core_half = 3.
+    cov_min_span_frac = 0.8
+    cov_max_gap_aa = 2.0
+    cov_min_pix = 10
+ 
+    line_available = {}
+    for w0, name in zip(linewaves, linenames):
+        sel = (wave > w0 - cov_half_window) & (wave < w0 + cov_half_window)
+        good = sel & np.isfinite(flux) & (flux > 0)
+        wg = wave[good]
+        covered = len(wg) >= cov_min_pix
+        if covered:
+            n_core = np.count_nonzero((wg > w0 - cov_core_half) & (wg < w0 + cov_core_half))
+            covered = ((n_core >= 3) and
+                       ((wg.max() - wg.min()) >= cov_min_span_frac * 2 * cov_half_window) and
+                       (np.max(np.diff(wg)) <= cov_max_gap_aa))
+        line_available[name] = bool(covered)
+    missing_lines = [n for n in linenames if not line_available[n]]
+    if missing_lines:
+        print('WARNING: lines not covered by the observed spectrum, skipped: %s'
+              % ', '.join(missing_lines))
+ 
+    Balmer_lineindex = [ind for ind in Balmer_lineindex if line_available[linenames[ind]]]
+    He_lineindex = [ind for ind in He_lineindex if line_available[linenames[ind]]]
+ 
+    if not any(linenames[ind] != 'HALPHA' for ind in Balmer_lineindex):
+        raise ValueError('%s: no Balmer line other than Halpha is covered by the '
+                         'spectrum, log g cannot be determined.' % ref_file)
+ 
     mask_peakproc = masks_blends(wave, rotation = "slow")
 
     ###################################################################################
@@ -2352,6 +2402,8 @@ def best_Tg(ref_file,spc_star,orig,table_calcTg,
 
     fluxmin = 1
     for ii in range(len(linenames)):
+        if not line_available[linenames[ii]]:
+            continue   # entries stay None for missing lines
         xrange = (linewaves[ii] - 30, linewaves[ii] + 30)
         sel = (wave > xrange[0]) & (wave < xrange[1])
         wave_st = wave[sel]
@@ -2376,7 +2428,7 @@ def best_Tg(ref_file,spc_star,orig,table_calcTg,
 
     rows = 1
     cols = len(Balmer_lineindex)
-    fluxes_syn = []
+    fluxes_syn = {}   # keyed by line index (not loop position)
     fig2, axs2 = plt.subplots(rows, cols, figsize=(7 * cols, 10))
  
     colors_cb = {"black": "#000000", "orange" : "#E69F00", "sky blue": "#56B4E9", "bluish green": "#009E73", 
@@ -2392,7 +2444,7 @@ def best_Tg(ref_file,spc_star,orig,table_calcTg,
 
  
     for i, ind in zip(range(len(Balmer_lineindex)), Balmer_lineindex):
-        fluxes_syn.append([])
+        fluxes_syn[ind] = []
         wave_st = wave_st_arr[ind]
         flux_st = flux_st_arr[ind]
  
@@ -2408,7 +2460,7 @@ def best_Tg(ref_file,spc_star,orig,table_calcTg,
                 modeli, fixed_micro, linenames[ind], int(vsini_star),
                 int(vmac_star), R=R_star)
             fit_syn = np.interp(wave_st, wavemodi, fluxmodi)
-            fluxes_syn[-1].append(fit_syn)
+            fluxes_syn[ind].append(fit_syn)
 
             if (gi > (np.amax(garr[mask_ind]) - 0.05)) and i > 0:
                 mask_window = (fit_syn < 0.9999)
@@ -2466,17 +2518,22 @@ def best_Tg(ref_file,spc_star,orig,table_calcTg,
     
     fig, ax = plt.subplots(2,1,figsize=(7,10)) # CHI^2 
 
-    Balmer_lineindex=[index for index, i in enumerate(linenames) if (i[0]=='H') and (i[1:3]!='EI') and ((i[1]!='A'))]
+    Balmer_lineindex=[index for index, i in enumerate(linenames) if (i[0]=='H') and (i[1:3]!='EI') and ((i[1]!='A'))
+                      and line_available[i]]
 
-    chi2min=np.empty(len(Balmer_lineindex))
-    gcentr_i = np.empty(len(Balmer_lineindex))
+    chi2min_list, gcentr_list, chi2_list, used_lineindex = [], [], [], []
     Balmer_lines = []
-    chi2=np.empty(len(Balmer_lineindex), dtype=object)
-
+    min_npts = 10   # minimum unmasked pixels to trust a line's chi2
+ 
     for i,ind in zip(range(len(Balmer_lineindex)),Balmer_lineindex):
         sigma=1
         wave_st=wave_st_arr[ind]
         flux_st=flux_st_arr[ind]
+
+        npts = np.count_nonzero(mask_updated[ind])
+        if npts < min_npts:
+            print('WARNING: %s has only %d usable pixels after masking. Skipping it.' % (linenames[ind], npts))
+            continue
                             
         chi2i=np.zeros(len(garr),dtype='float64')
                 
@@ -2489,19 +2546,35 @@ def best_Tg(ref_file,spc_star,orig,table_calcTg,
                 
             except:
                 print('No model with the following parameters:')
-                print(FW_measure['Grid_name'][FW_measure["He"] == fixed_He][0], 
-                      el_input, str(int(Tarri)), str(int(gi)),
-                      fixed_He, fixed_Q, fixed_b, fixed_abun)    
+                print(el_input)
+                print(str(int(Tarri)))
+                print(str(int(gi)))
+                print(fixed_He, fixed_Q, fixed_b, fixed_abun)    
                 chi2i[g_ind]=np.nan # DO NOT TAKE THESE POINTS INTO ACCOUNT IN THE ANALYSIS
         
+        if np.all(np.isnan(chi2i)):
+            print('WARNING: no valid chi2 values for %s. Skipping it.' % linenames[ind])
+            continue
+
         #CHI^2
         ax[0].plot(garr/100,chi2i,'.-',label=linenames[ind],color=colors[ind])
 
-        chi2[i] = chi2i
+        chi2_list.append(chi2i)
         Balmer_lines.append(linenames[ind])
-        gcentr_i[i] = int(garr[np.nanargmin(chi2i)]) 
-
-        chi2min[i]=np.nanmin(chi2i) 
+        gcentr_list.append(int(garr[np.nanargmin(chi2i)]))
+        chi2min_list.append(np.nanmin(chi2i))
+        used_lineindex.append(ind)
+ 
+    if len(used_lineindex) == 0:
+        raise ValueError('%s: no usable Balmer line for the log g determination.' % ref_file)
+ 
+    # from here on, only the lines that were actually used
+    Balmer_lineindex = used_lineindex
+    chi2min = np.array(chi2min_list, dtype=float)
+    gcentr_i = np.array(gcentr_list, dtype=float)
+    chi2 = np.empty(len(chi2_list), dtype=object)
+    for i in range(len(chi2_list)):
+        chi2[i] = chi2_list[i]
 
     ax[0].set_ylabel(r'$\chi^2_i$')
     
@@ -2702,7 +2775,7 @@ def best_Tg(ref_file,spc_star,orig,table_calcTg,
     
     nearest_index=[min(range(len(garr_copy)),key=lambda i : abs(int(garr_copy[i])-int(gcentr)))]
     Terr=int(np.around(np.mean(np.array([table_calcTg['ATeff+'][nearest_index],
-                    table_calcTg['ATeff-'][nearest_index]],dtype=int)),-2)) #! MEAN INSTEADO OF MAX? 
+                    table_calcTg['ATeff-'][nearest_index]],dtype=int)),-2)) #! MEAN OR MAX? 
     if Terr<100: Terr = 100
      
     fitint=np.polyfit(garr_copy,Teff_copy,deg=1)
@@ -2731,7 +2804,14 @@ def best_Tg(ref_file,spc_star,orig,table_calcTg,
     # 
     # UPDATE 2026 SEPT 23: FIJAMOS BETA (o no)
 
-    Balmer_lineindex=[index for index, i in enumerate(linenames) if (i[0]=='H') and (i[1:3]!='EI')]
+
+    Balmer_lineindex=[index for index, i in enumerate(linenames) if (i[0]=='H') and (i[1:3]!='EI')
+                      and line_available[i]]
+    # line used for the wind figure: Halpha if it is there, otherwise the next available Balmer line
+    ind_w = Balmer_lineindex[0]
+    if linenames[ind_w] != 'HALPHA':
+        print('WARNING: HALPHA not available, wind (Q, b) constrained with %s'
+              % ', '.join(linenames[j] for j in Balmer_lineindex[0:2]))
 
     garr_new=sorted(set(FW_measure['g']))
 
@@ -2755,7 +2835,7 @@ def best_Tg(ref_file,spc_star,orig,table_calcTg,
                                      el_input, str('%d'%(int(nearest_T))), str(int(nearest_g)),
                               fixed_He, Qi, bi,  fixed_abun)
                 
-                wavemodi,fluxmodi=broadened_FASTWIND_model(modeli,fixed_micro, linenames[0] ,int(vsini_star),
+                wavemodi,fluxmodi=broadened_FASTWIND_model(modeli,fixed_micro, linenames[ind_w] ,int(vsini_star),
                                                                int(vmac_star),R=R_star)
         
                 count = count + 1 
@@ -2836,7 +2916,7 @@ def best_Tg(ref_file,spc_star,orig,table_calcTg,
                     print('No model with b=%s and Q=%s. Skipping...'%(fixed_b,Qi))
 
         chi2_Q.append(chi2i_Q)
-        chi2min_Q[ind]=np.nanmin(chi2i_Q)   
+        chi2min_Q[c]=np.nanmin(chi2i_Q)   
         
         chi2i_argsort=np.argsort(chi2i_Q)
         chi2i_sort=chi2i_Q[chi2i_argsort]
@@ -2882,9 +2962,15 @@ def best_Tg(ref_file,spc_star,orig,table_calcTg,
     rows0=2
     cols0=len(He_lineindex)*len(Balmer_lineindex)
         
-    fig0=plt.figure(figsize=(20,10),constrained_layout=True)    
-    gs0=fig0.add_gridspec(rows0,cols0)
-    
+    fig0=plt.figure(figsize=(20,10), layout = "constrained")    
+    subfigs = fig0.subfigures(2, 1)
+
+    axs_H  = np.atleast_1d(subfigs[0].subplots(1, len(Balmer_lineindex), sharey=True))
+    axs_He = np.atleast_1d(subfigs[1].subplots(1, len(He_lineindex),     sharey=True))
+
+    subfigs[0].subplots_adjust(left=0.05, right=0.99, bottom=0.18, top=0.85, wspace=0.05)
+    subfigs[1].subplots_adjust(left=0.05, right=0.99, bottom=0.18, top=0.95, wspace=0.05)
+
     #Primero dibujamos las lineas de Balmer
     
     row0=0
@@ -2895,8 +2981,8 @@ def best_Tg(ref_file,spc_star,orig,table_calcTg,
         if np.nanmin(flux_st_arr[ind])<fluxmin:
             fluxmin=np.nanmin(flux_st_arr[ind])-0.05
     
-    for c,ind in zip(range(len(Balmer_lineindex)),Balmer_lineindex):        
-        ax=fig0.add_subplot(gs0[0,int(start):int(start+step)])
+    for c,ind in zip(range(len(Balmer_lineindex)),Balmer_lineindex):   
+        ax = axs_H[c]     
         ax.axvline(linewaves[ind], color='red',ls='--', alpha=0.75)
 
         ax.plot(wave_st_arr[ind],flux_st_arr[ind],label=linenames[ind],c='navy')
@@ -2919,10 +3005,10 @@ def best_Tg(ref_file,spc_star,orig,table_calcTg,
         ax.set_ylim(fluxmin,1.3)       
         ax.set_xlabel(r'$\lambda$ ($\AA$)')
         ax.legend(loc='upper right',fontsize="15",fancybox=True, framealpha=0.7)
-        if start<1:
+        if c == 0:                       
             ax.set_ylabel('Normalized flux')
-        
-        start=start+step
+        else:
+            ax.tick_params(labelleft=False)
           
     #Ahora dibujamos las lineas de He
     
@@ -2934,7 +3020,7 @@ def best_Tg(ref_file,spc_star,orig,table_calcTg,
         if np.nanmin(flux_st_arr[ind])<fluxmin:
             fluxmin=np.nanmin(flux_st_arr[ind])-0.05    
     for c,ind in zip(range(len(He_lineindex)),He_lineindex):
-        ax=fig0.add_subplot(gs0[1,int(start):int(start+step)])
+        ax = axs_He[c]
         ax.axvline(linewaves[ind], color='red',ls='--', alpha=0.75)
 
         ax.plot(wave_st_arr[ind],flux_st_arr[ind],label=linenames[ind],c='navy')
@@ -2953,10 +3039,10 @@ def best_Tg(ref_file,spc_star,orig,table_calcTg,
         ax.legend(loc='upper right',fontsize="15",fancybox=True, framealpha=0.7)
         ax.set_xlabel(r'$\lambda$ ($\AA$)')
         ax.legend(loc='upper right',fontsize="15",fancybox=True, framealpha=0.7)
-        if start<1:
+        if c == 0:                       
             ax.set_ylabel('Normalized flux')
-
-        start=start+step    
+        else:
+            ax.tick_params(labelleft=False)
         # ax.set_title( "He= " + fixed_He + "Q=" + fixed_Q + "b=" + fixed_b + "abSi=" + fixed_abun + "micro" + fixed_micro)  
     # fig0.suptitle('%s %s - log g=%.1f dex, Teff=%i K' %(star_name,spc_star,int(nearest_g)/100,int(nearest_T)*100), fontsize=25)
 
@@ -5421,6 +5507,7 @@ def parameters(ref_file,el_input,star_db,star_measure,finallinelist,linestab,lin
             final_abun='centr'
             microlist=sorted(set(FW_EW_measure_tab['micro']))
             final_micro=microlist[min(range(len(microlist)),key=lambda i : abs(int(microlist[i])-float(final_micro)))]
+            n=1
                     
         else:
             final_Q='1400'
@@ -5433,6 +5520,7 @@ def parameters(ref_file,el_input,star_db,star_measure,finallinelist,linestab,lin
                 final_micro='005'
             else:
                 final_micro='001' 
+            n=0
     else:
         final_Q='1400'
         final_He='10'
@@ -5444,6 +5532,7 @@ def parameters(ref_file,el_input,star_db,star_measure,finallinelist,linestab,lin
             final_micro='005'
         else:
             final_micro='001'
+        n=0
     
     n = 0 
 
