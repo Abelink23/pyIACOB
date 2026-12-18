@@ -37,6 +37,9 @@ def load_default_paths(dir_paths_file='paths.txt'):
         Paths for the main directories (main, data, ib, maui, tracks, tess).
     '''
     paths_file = Path(dir_paths_file)
+    if not paths_file.is_file(): # CMS: search paths.txt in pyIACOB folder
+        pyIACOB_path = Path(__file__).resolve().parent
+        paths_file = Path(pyIACOB_path / dir_paths_file)
     while not paths_file.is_file():
         msg.error(f"File '{paths_file}' not found...")
         paths_file = Path(input("Please provide the full path to the file: ").strip())
