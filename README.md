@@ -57,15 +57,11 @@ Add this line to your ~/.bashrc or ~/.zshrc, replacing the path with the locatio
 
 This allows you to run import db, import spec, etc. from any directory without cd-ing into the pyIACOB folder.
 
-To load pyIACOB and activate your environment, you can add an alias to your ~/.bashrc or ~/.zshrc:
+To load pyIACOB and activate your environment, you can add an alias to your ~/.bashrc or ~/.zshrc depending on your environment manager:
 
-- For Conda users:
+      alias pyIACOB="conda activate <name_of_the_env> && export PYTHONPATH="/path/to/pyIACOB:$PYTHONPATH"'
+      alias pyIACOB="source /path/to/<name_of_the_env>/bin/activate && export PYTHONPATH="/path/to/pyIACOB:$PYTHONPATH"'
 
-      alias pyIACOB="conda activate <name_of_the_env> && cd /path/to/pyIACOB"
-
-- For venv users:
-
-      alias pyIACOB="source /path/to/<name_of_the_env>/bin/activate && cd /path/to/pyIACOB"
 
 ## Downloading the IACOB spectra:
 Spectra from the IACOB spectroscopic database stored locally. IACOB spectra can be downloaded from: https://research.iac.es/proyecto/iacob/iacobcat/
